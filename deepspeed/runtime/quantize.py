@@ -3,6 +3,7 @@
 
 # DeepSpeed Team
 
+import os
 import torch
 import math
 from deepspeed.utils import logger
@@ -35,18 +36,23 @@ class Quantizer(object):
         self.use_quantizer_kernel = use_quantizer_kernel
         self.q_rounding = q_rounding
         self.layer_num = layer_num
+        self.log_bits = os.getenv('DS_MOQ_LOG_BITS', '0').lower() in ('1', 'true', 'yes', 'on')
+        self.log_interval = max(1, int(os.getenv('DS_MOQ_LOG_INTERVAL', '1')))
+        self._step_status_logged = False
+        self._tracked_parameters = []
 
     def any_precision_switch(self):
         # Temporary disabled functionality
         if self.layer_num == 0:
             return True
-        result = False
-        for index in range(self.layer_num):
-            if self.q_start_bits[index] != self.q_target_bits:
-                next_step = self.qsteps + (TWO_D_PARAMS * (self.layer_num if self.layer_num != 0 else 1))
-                if next_step >= self.q_period[index]:
-                    result = True
-        return result
+        if not self._tracked_parameters:
+            return True
+
+        next_step = self.qsteps + (TWO_D_PARAMS * self.layer_num)
+        for param in self._tracked_parameters:
+            if param.start_bits != param.target_bits and next_step >= param.q_period:
+                return True
+        return False
 
     def quantize(self, parameter_group, overflow, eigenvalue_enabled, block_eigenvalue={}):
 
@@ -54,12 +60,28 @@ class Quantizer(object):
             return
 
         self.step()
+        self._step_status_logged = False
+        self._tracked_parameters = [
+            p for group in parameter_group for p in group if len(p.size()) > 1 and hasattr(p, 'start_bits') and p.start_bits
+        ]
 
         self.update_fp16_ratio()
 
         for i in range(len(parameter_group)):
             for p in parameter_group[i]:
                 if len(p.size()) > 1 and hasattr(p, "start_bits") and p.start_bits:
+                    if self.log_bits and not self._step_status_logged and self.qsteps % self.log_interval == 0:
+                        logger.info(
+                            'MoQ active: qstep=%s current_bits=%s target_bits=%s q_period=%s kernel=%s mixed_fp16=%s shape=%s',
+                            self.qsteps,
+                            p.start_bits,
+                            p.target_bits,
+                            p.q_period,
+                            self.use_quantizer_kernel,
+                            self.q_mixed_fp16,
+                            tuple(p.shape),
+                        )
+                        self._step_status_logged = True
                     param_id = id(p)
                     if block_eigenvalue is None:
                         eigenvalue, layer_id = None, 0
@@ -68,7 +90,7 @@ class Quantizer(object):
                                                                                                                 0)
                     if eigenvalue is not None:
                         factor = 1 + math.floor(eigenvalue * 4)
-                        p.data = self.compute_quantization(p.data, layer_id, factor)
+                        p.data = self.compute_quantization(p, layer_id, factor)
                     else:
                         p.data = self.compute_quantization(p, layer_id)
 
@@ -134,13 +156,19 @@ class Quantizer(object):
 
         if input.start_bits != input.target_bits:
             if self.qsteps >= input.q_period:
+                previous_bits = input.start_bits
                 self.quantize_real_ratio = 1.0
                 input.q_period <<= 1
                 input.q_period *= factor
                 input.start_bits -= 1
-                if self.q_verbose:
+                if self.q_verbose or self.log_bits:
                     logger.info(
-                        f'Quantization settings: current bit-precision = {input.start_bits}, step = {self.qsteps}, quantization period = {input.q_period}, index = {index}'
+                        'MoQ precision switch: %s -> %s bits at qstep=%s next_q_period=%s index=%s',
+                        previous_bits,
+                        input.start_bits,
+                        self.qsteps,
+                        input.q_period,
+                        index,
                     )
         assert (input.start_bits >= input.target_bits), \
             'Quantization bit is lower than target precision bits!'

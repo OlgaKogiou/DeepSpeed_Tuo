@@ -58,9 +58,9 @@ class LossScalerBase:
     def update_scale(self, overflow):
         pass
 
-    def backward(self, loss, retain_graph=False):
+    def backward(self, loss, create_graph=False, retain_graph=False):
         scaled_loss = loss * self.loss_scale
-        scaled_loss.backward(retain_graph=retain_graph)
+        scaled_loss.backward(create_graph=create_graph, retain_graph=retain_graph)
         # print(f'LossScalerBackward: {scaled_loss=}')
 
 

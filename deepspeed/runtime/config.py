@@ -57,6 +57,7 @@ from ..elasticity.constants import (
 from ..profiling.config import DeepSpeedFlopsProfilerConfig
 from ..autotuning.config import DeepSpeedAutotuningConfig
 from ..nebula.config import DeepSpeedNebulaConfig
+from ..compression.constants import COMPRESSION_TRAINING, WEIGHT_QUANTIZATION, SHARED_PARAMETERS, WEIGHT_QUANTIZE_ENABLED
 
 from ..compression.config import get_compression_config, get_quantize_enabled
 from ..compression.constants import *
@@ -562,10 +563,23 @@ def get_expert_data_topo_config(param_dict):
     return get_scalar_param(param_dict, USE_DATA_BEFORE_EXPERT_PARALLEL, USE_DATA_BEFORE_EXPERT_PARALLEL_DEFAULT)
 
 
+def get_eigenvalue_param_dict(param_dict):
+    if COMPRESSION_TRAINING in param_dict.keys():
+        compression_param_dict = param_dict[COMPRESSION_TRAINING]
+        if WEIGHT_QUANTIZATION in compression_param_dict.keys():
+            weight_quantization_param_dict = compression_param_dict[WEIGHT_QUANTIZATION]
+            if SHARED_PARAMETERS in weight_quantization_param_dict.keys():
+                return weight_quantization_param_dict[SHARED_PARAMETERS]
+
+    if QUANTIZE_TRAINING in param_dict.keys():
+        return param_dict[QUANTIZE_TRAINING]
+
+    return None
+
+
 def get_eigenvalue_config(param_dict):
-    if get_quantize_enabled(param_dict):
-        param_dict = param_dict[QUANTIZE_TRAINING]
-        assert not get_eigenvalue_enabled(param_dict), "Eigenvalue based MoQ is temporarily disabled"
+    param_dict = get_eigenvalue_param_dict(param_dict)
+    if param_dict is not None and get_scalar_param(param_dict, WEIGHT_QUANTIZE_ENABLED, False):
         return (
             get_eigenvalue_enabled(param_dict),
             get_eigenvalue_verbose(param_dict),

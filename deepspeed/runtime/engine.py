@@ -5,6 +5,7 @@
 
 import os
 import re
+import os
 import stat
 import torch
 import hashlib
@@ -1435,9 +1436,23 @@ class DeepSpeedEngine(Module):
             q_verbose,
             use_quantizer_kernel,
         ) = self.quantize_training()
+        if q_verbose or os.getenv('DS_MOQ_LOG_BITS', '0').lower() in ('1', 'true', 'yes', 'on'):
+            logger.info(
+                'MoQ config: enabled=%s in_forward=%s fp16=%s bf16=%s groups=%s kernel=%s type=%s rounding=%s',
+                quantize_enabled,
+                quantize_weight_in_forward,
+                self.fp16_enabled(),
+                self.bfloat16_enabled(),
+                q_groups,
+                use_quantizer_kernel,
+                q_type,
+                q_rounding,
+            )
         if quantize_enabled and not quantize_weight_in_forward:
-            assert self.fp16_enabled(
-            ), "MoQ (quantize in optimization step) weight quantization is only supported for FP16"
+            assert self.fp16_enabled() or self.bfloat16_enabled(
+            ), "MoQ (quantize in optimization step) weight quantization is only supported for FP16 or BF16"
+            assert not (self.bfloat16_enabled() and use_quantizer_kernel
+                        ), "MoQ BF16 weight quantization is only supported without quantizer_kernel"
         quantizer = None
         if quantize_enabled and not quantize_weight_in_forward:
             from deepspeed.runtime.quantize import Quantizer
@@ -1453,6 +1468,10 @@ class DeepSpeedEngine(Module):
                 use_quantizer_kernel,
                 self.eigenvalue_layer_num() if self.eigenvalue_enabled() else 0,
             )
+            if q_verbose or os.getenv('DS_MOQ_LOG_BITS', '0').lower() in ('1', 'true', 'yes', 'on'):
+                logger.info('MoQ runtime quantizer initialized')
+        elif q_verbose or os.getenv('DS_MOQ_LOG_BITS', '0').lower() in ('1', 'true', 'yes', 'on'):
+            logger.info('MoQ runtime quantizer not initialized')
         return quantizer
 
     def _configure_fp16_optimizer(self, optimizer):
@@ -2015,9 +2034,15 @@ class DeepSpeedEngine(Module):
 
         self._start_timers(self.engine_timers.backward_inner_timers)
 
+        need_eigenvalue_graph = self.eigenvalue_enabled() and self.is_gradient_accumulation_boundary() and \
+            self.quantizer.any_precision_switch()
+
         if self.zero_optimization():
             self.optimizer.is_gradient_accumulation_boundary = self.is_gradient_accumulation_boundary()
-            self.optimizer.backward(loss, retain_graph=retain_graph)
+            if need_eigenvalue_graph:
+                self.optimizer.backward(loss, create_graph=True, retain_graph=True)
+            else:
+                self.optimizer.backward(loss, retain_graph=retain_graph)
         elif self.amp_enabled():
             # AMP requires delaying unscale when inside gradient accumulation boundaries
             # https://nvidia.github.io/apex/advanced.html#gradient-accumulation-across-iterations
@@ -2025,14 +2050,14 @@ class DeepSpeedEngine(Module):
             with amp.scale_loss(loss, self.optimizer, delay_unscale=delay_unscale) as scaled_loss:
                 scaled_loss.backward(retain_graph=retain_graph)
         elif self.fp16_enabled():
-            if self.eigenvalue_enabled():
+            if need_eigenvalue_graph:
                 self.optimizer.backward(loss, create_graph=True, retain_graph=True)
             else:
                 self.optimizer.backward(loss, retain_graph=retain_graph)
         elif self.bfloat16_enabled():
             self.optimizer.backward(loss)
         else:
-            if self.eigenvalue_enabled():
+            if need_eigenvalue_graph:
                 loss.backward(create_graph=True, retain_graph=True)
             else:
                 loss.backward(retain_graph=retain_graph)
@@ -2041,7 +2066,10 @@ class DeepSpeedEngine(Module):
 
         self._start_timers(self.engine_timers.backward_reduce_timers)
 
-        if allreduce_gradients and self.enable_backward_allreduce:
+        self._defer_eigenvalue_zero_reduce = bool(need_eigenvalue_graph and self.fp16_enabled()
+                              and self.zero_optimization_partition_gradients())
+
+        if allreduce_gradients and self.enable_backward_allreduce and not self._defer_eigenvalue_zero_reduce:
             # Traditional code path that allreduces the module parameter grads
             self.allreduce_gradients()
 
@@ -2197,11 +2225,27 @@ class DeepSpeedEngine(Module):
         if self.is_gradient_accumulation_boundary():
             self.gas_boundary_ctr += 1
 
+            eigenvalue_overflow = False
+            if getattr(self, '_defer_eigenvalue_zero_reduce', False) and self.fp16_enabled() and hasattr(
+                    self.optimizer, 'check_overflow'):
+                self.optimizer.check_overflow(partition_gradients=False)
+                eigenvalue_overflow = bool(getattr(self.optimizer, 'overflow', False))
+
             if (self.eigenvalue_enabled() and (self.gas_boundary_ctr % self.eigenvalue_gas_boundary_resolution() == 0)
-                    and self.quantizer.any_precision_switch()):
+                    and self.quantizer.any_precision_switch() and not eigenvalue_overflow):
                 log_dist(f"computing eigenvalue...", ranks=[0])
+                eigenvalue_scale = getattr(self.optimizer, 'cur_scale', 1.0)
                 self.block_eigenvalue = self.eigenvalue.compute_eigenvalue(self.module, self.device,
-                                                                           self.optimizer.cur_scale)
+                                                                           eigenvalue_scale)
+            elif (self.eigenvalue_enabled() and (self.gas_boundary_ctr % self.eigenvalue_gas_boundary_resolution() == 0)
+                  and self.quantizer.any_precision_switch() and eigenvalue_overflow):
+                log_dist("skipping eigenvalue due to fp16 gradient overflow before optimizer step", ranks=[0])
+                self.block_eigenvalue = []
+
+            if getattr(self, '_defer_eigenvalue_zero_reduce', False):
+                self.optimizer.retain_grad_for_eigenvalue = False
+                self.optimizer.reduce_gradients(pipeline_parallel=self.pipeline_parallelism)
+                self._defer_eigenvalue_zero_reduce = False
 
             if self.progressive_layer_drop:
                 self.progressive_layer_drop.update_state(self.global_steps)

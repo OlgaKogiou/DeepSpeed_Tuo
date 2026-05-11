@@ -798,7 +798,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         # No need to keep the gradients anymore.
         # All gradients required by the step
         # are in self.averaged_gradients
-        self.zero_grad(set_to_none=True)
+        if not getattr(self, 'retain_grad_for_eigenvalue', False):
+            self.zero_grad(set_to_none=True)
         see_memory_usage(f"End ipg_epilogue")
 
     # resets all partition to no reduced
@@ -1419,6 +1420,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         #####################################################################
 
     def reduce_ready_partitions_and_remove_grads(self, param, i):
+        if getattr(self, 'retain_grad_for_eigenvalue', False):
+            return
+
         if self.partition_gradients or self.is_gradient_accumulation_boundary:
             self.reduce_independent_p_g_buckets_and_remove_grads(param, i)
 
@@ -2031,7 +2035,7 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         inf_or_nan = nan.logical_or(inf)
         return inf_or_nan.float().max()
 
-    def backward(self, loss, retain_graph=False):
+    def backward(self, loss, create_graph=False, retain_graph=False):
         """
         :attr:`backward` performs the following steps:
 
@@ -2056,11 +2060,13 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
                 self.ipg_buffer.append(buf_1)
             self.ipg_index = 0
 
-        if self.custom_loss_scaler:
-            scaled_loss = self.external_loss_scale * loss
-            scaled_loss.backward()
-        else:
-            self.loss_scaler.backward(loss.float(), retain_graph=retain_graph)
+            self.retain_grad_for_eigenvalue = create_graph
+
+            if self.custom_loss_scaler:
+                scaled_loss = self.external_loss_scale * loss
+                scaled_loss.backward(create_graph=create_graph, retain_graph=retain_graph)
+            else:
+                self.loss_scaler.backward(loss.float(), create_graph=create_graph, retain_graph=retain_graph)
 
         # Only for Stage 1, Mode 2
         if self.use_grad_accum_attribute:
