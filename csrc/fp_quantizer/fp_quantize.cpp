@@ -3,14 +3,21 @@
 
 // DeepSpeed Team
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(BF16_AVAILABLE)
+#define BF16_AVAILABLE
+#endif
+
 #include "fp_quantize.h"
 
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
+#include <iostream>
 #include <torch/extension.h>
 #include <vector>
 
 #define DISPATCH_QUANTIZE(T_TYPE, C_TYPE, mantisa, exponent)                             \
     if (val.options().dtype() == torch::T_TYPE) {                                        \
+        dispatched = true;                                                               \
         launch_quantization<C_TYPE, mantisa, exponent>((C_TYPE*)val.data_ptr(),          \
                                                        (uint8_t*)out.data_ptr(),         \
                                                        num_groups,                       \
@@ -37,10 +44,19 @@ at::Tensor quantize(torch::Tensor& out,
                                           // in case accuracy is not matching!
     int num_groups = total_elems / group_size;
 
+    bool dispatched = false;
+
     DISPATCH_QUANTIZE(kHalf, __half, 23, 8);
 #ifdef BF16_AVAILABLE
     DISPATCH_QUANTIZE(kBFloat16, __nv_bfloat16, 23, 8);
 #endif
+
+    TORCH_CHECK(dispatched,
+                "FP quantizer does not support dtype ",
+                static_cast<int>(val.scalar_type()));
+
+    AT_CUDA_CHECK(cudaGetLastError());
+    AT_CUDA_CHECK(cudaDeviceSynchronize());
 
     return out;
 }
@@ -71,6 +87,9 @@ void dequantize(torch::Tensor& val,
 #ifdef BF16_AVAILABLE
     DISPATCH_DEQUANTIZE(kBFloat16, __nv_bfloat16, 7);
 #endif
+
+    AT_CUDA_CHECK(cudaGetLastError());
+    AT_CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 #define DISPATCH_DEQUANTIZE_INDEX(T_TYPE, C_TYPE, mantisa)                                  \
@@ -101,6 +120,9 @@ void selective_dequantize(torch::Tensor& val,
 #ifdef BF16_AVAILABLE
     DISPATCH_DEQUANTIZE_INDEX(kBFloat16, __nv_bfloat16, 7);
 #endif
+
+    AT_CUDA_CHECK(cudaGetLastError());
+    AT_CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 at::Tensor get_scales(torch::Tensor& out, int num_groups)
